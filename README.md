@@ -1,5 +1,9 @@
 # 🌌 Waveshare RP2350-LCD-1.47-A Sci-Fi AI Agent Dashboard
 
+<p align="center">
+  <img src="assets/thumbnail.jpg" width="340" alt="NEURAL OS v2.0 live telemetry display">
+</p>
+
 A premium, zero-dependency, ultra-high-performance sci-fi animated dashboard for the **Waveshare RP2350-LCD-1.47-A** development board (featuring a 1.47-inch 172x320 pixels IPS display, powered by the Raspberry Pi RP2350 microcontroller).
 
 This project features a fully self-contained graphics rendering engine and display driver written directly using Pico SDK hardware registers and SPI, demonstrating how to achieve **~50 FPS flicker-free animation** without external graphical libraries.
