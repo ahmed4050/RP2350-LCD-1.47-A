@@ -47,6 +47,15 @@
 #define SCREEN_HEIGHT  320
 #define LCD_COL_OFFSET 34    // 172px window centered in 240x320 ST7789 controller
 
+#define SPI_FREQ_MHZ   24     // Hardware SPI0 clock (MHz) - keep in sync with SPISettings below
+#define PAGE_COUNT     3      // Number of dashboard screens (rotating)
+#define PAGE_INTERVAL_MS 6000 // Rotate screens every N ms
+
+// Physical board constants (Waveshare RP2350-LCD-1.47-A)
+#define PHYS_SRAM_KB   520
+#define PHYS_FLASH_MB  16
+#define PHYS_CORES     2
+
 // ----------------------------------------------------------------------------
 //   Color Palette (RGB565 - High Tech / Cyberpunk / Aerospace Theme)
 // ----------------------------------------------------------------------------
@@ -234,7 +243,7 @@ static int get8x12Index(char c) {
 // ============================================================================
 class DirectST7789 {
 public:
-  SPISettings s{24000000, MSBFIRST, SPI_MODE0};
+  SPISettings s{SPI_FREQ_MHZ * 1000000, MSBFIRST, SPI_MODE0};
 
   void cmd(uint8_t c) {
     SPI.beginTransaction(s);
@@ -553,6 +562,15 @@ static uint32_t bootTimeMs = 0;
 static uint32_t frameCounter = 0;
 static float    measuredFPS = 60.0f;
 
+// Real measured performance (updated every frame)
+static uint32_t renderTimeUs = 0;   // time to draw a frame (before SPI flush)
+static uint32_t spiTimeUs = 0;      // time inside the SPI burst transfer
+static uint32_t frameTimeUs = 16667;// duration of the last full frame
+
+// Multi-page rotating dashboard state
+static int      currentPage = 0;
+static uint32_t pageSwitchAt = 0;
+
 void sampleTelemetry() {
   cpuMHz = rp2040.f_cpu() / 1000000;
   memTotal = rp2040.getTotalHeap();
@@ -630,58 +648,15 @@ void setup() {
 }
 
 // ============================================================================
-//   Main Render Loop
+//   Multi-Page Dashboard Renderers
 // ============================================================================
-void loop() {
-  static uint32_t lastSample = 0;
-  static uint32_t fpsTimer = 0;
-  static uint32_t frameCountLast = 0;
+static const char *const PAGE_NAMES[PAGE_COUNT] = {"MAIN", "PERF", "SYSTEM"};
 
+// Shared header banner: chip badge + rotating page title + page dots + heartbeat
+void renderHeader() {
   uint32_t now = millis();
   float t = now / 1000.0f;
 
-  // Measure Real FPS every 500ms
-  if (now - fpsTimer >= 500) {
-    measuredFPS = ((frameCounter - frameCountLast) * 1000.0f) / (now - fpsTimer);
-    frameCountLast = frameCounter;
-    fpsTimer = now;
-  }
-  frameCounter++;
-
-  // Sample hardware telemetry every 150ms
-  if (now - lastSample > 150) {
-    sampleTelemetry();
-    lastSample = now;
-  }
-
-  // Calculate Uptime
-  uint32_t totalSec = (now - bootTimeMs) / 1000;
-  uint32_t days     = totalSec / 86400;
-  uint32_t hours    = (totalSec % 86400) / 3600;
-  uint32_t minutes  = (totalSec % 3600) / 60;
-  uint32_t seconds  = totalSec % 60;
-  uint32_t tenths   = (now % 1000) / 100;
-
-  // Clear Framebuffer
-  fillScreen(C_BG);
-
-  // Subtle background dot matrix grid
-  for (int16_t gy = 4; gy < SCREEN_HEIGHT; gy += 14) {
-    for (int16_t gx = 4; gx < SCREEN_WIDTH; gx += 14) {
-      drawPixel(gx, gy, C_GRID_DOT);
-    }
-  }
-
-  // Outer Screen Border
-  drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, C_PANEL_BORDER);
-  drawPixel(1, 1, C_CYAN);
-  drawPixel(SCREEN_WIDTH - 2, 1, C_CYAN);
-  drawPixel(1, SCREEN_HEIGHT - 2, C_CYAN);
-  drawPixel(SCREEN_WIDTH - 2, SCREEN_HEIGHT - 2, C_CYAN);
-
-  // --------------------------------------------------------------------------
-  //   1. HEADER BANNER (y: 2..22)
-  // --------------------------------------------------------------------------
   fillRect(2, 2, SCREEN_WIDTH - 4, 20, C_PANEL_BG);
   drawFastHLine(2, 22, SCREEN_WIDTH - 4, C_PANEL_EDGE);
 
@@ -690,24 +665,36 @@ void loop() {
   drawRect(4, 4, 48, 14, C_CYAN);
   drawString5x7(7, 8, "RP2350A", C_WHITE, 1);
 
-  // Title in Center
-  drawString5x7(58, 8, "NEURAL-OS", C_GOLD, 1);
+  // Page Title (centered)
+  const char *pg = PAGE_NAMES[currentPage];
+  int16_t tw = getStringWidth5x7(pg, 1);
+  drawString5x7(SCREEN_WIDTH / 2 - tw / 2, 8, pg, C_GOLD, 1);
 
-  // Pulsing Heartbeat / Live LED on Right
+  // Page indicator dots
+  for (int i = 0; i < PAGE_COUNT; i++) {
+    int16_t dx = SCREEN_WIDTH - 22 - (PAGE_COUNT - 1 - i) * 9;
+    if (i == currentPage) fillCircle(dx, 11, 2, C_CYAN);
+    else drawPixel(dx, 11, C_GRAY_MID);
+  }
+
+  // Pulsing heartbeat LED
   bool pulseState = ((int)(t * 3.5f) % 2) == 0;
-  fillCircle(SCREEN_WIDTH - 12, 11, 3, pulseState ? C_GREEN : C_GREEN_DIM);
-  drawCircle(SCREEN_WIDTH - 12, 11, 4, C_GREEN);
-  drawString5x7(SCREEN_WIDTH - 38, 8, "LIVE", pulseState ? C_WHITE : C_GRAY_MID, 1);
+  fillCircle(SCREEN_WIDTH - 11, 11, 2, pulseState ? C_GREEN : C_GREEN_DIM);
+}
 
-  // --------------------------------------------------------------------------
-  //   2. CPU & CORE TELEMETRY CARD (y: 26..98, h: 72)
-  // --------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+//   PAGE 0 - MAIN TELEMETRY (CPU / Thermal / Memory / Uptime)
+// ----------------------------------------------------------------------------
+void renderPageMain() {
+  uint32_t now = millis();
+  float t = now / 1000.0f;
+
+  // ---- CPU CARD ----
   drawTechCard(3, 26, SCREEN_WIDTH - 6, 72, "CPU FREQ", C_GOLD);
 
   int16_t cpuCenterX = 44;
   int16_t cpuCenterY = 64;
 
-  // Dual Counter-Rotating Tech Gyro Rings
   float a1 = fmodf(t * 2.2f, 6.283f);
   float a2 = fmodf(-t * 2.8f, 6.283f);
   drawTechArc(cpuCenterX, cpuCenterY, 26, a1, 2.2f, C_CYAN, 2, 0.06f);
@@ -715,59 +702,56 @@ void loop() {
   drawTechArc(cpuCenterX, cpuCenterY, 20, a2, 2.5f, C_GOLD, 2, 0.08f);
   drawCircle(cpuCenterX, cpuCenterY, 15, C_PANEL_BORDER);
 
-  // Big Frequency Numbers (8x12 Font)
   char mhzStr[8];
   snprintf(mhzStr, sizeof mhzStr, "%d", cpuMHz);
   int16_t numW = getStringWidth8x12(mhzStr, 1);
-  drawString8x12(cpuCenterX - numW / 2 + 1, cpuCenterY - 6, mhzStr, C_WHITE, 1);
+  drawString8x12(cpuCenterX - numW / 2 + 1, cpuCenterY - 8, mhzStr, C_WHITE, 1);
+  int16_t mhzW = getStringWidth5x7("MHz", 1);
+  drawString5x7(cpuCenterX - mhzW / 2, cpuCenterY + 8, "MHz", C_CYAN, 1);
 
-  // Right Side Specs & Details
   drawString5x7(78, 38, "SYS PLL", C_CYAN, 1);
-  drawString5x7(122, 38, "150M", C_WHITE, 1);
+  char f1[8];
+  snprintf(f1, sizeof f1, "%dM", cpuMHz);
+  drawString5x7(SCREEN_WIDTH - 10 - getStringWidth5x7(f1, 1), 38, f1, C_WHITE, 1);
 
   char coreStr[16];
   snprintf(coreStr, sizeof coreStr, "CORE %d", rp2040.cpuid());
   drawString5x7(78, 50, coreStr, C_GOLD, 1);
-  drawString5x7(122, 50, "ARM33", C_GRAY_LIGHT, 1);
+  drawString5x7(SCREEN_WIDTH - 10 - getStringWidth5x7("ARM33", 1), 50, "ARM33", C_GRAY_LIGHT, 1);
 
   drawString5x7(78, 62, "FPU", C_GREEN, 1);
   drawString5x7(104, 62, "V8M-FP", C_GRAY_LIGHT, 1);
 
-  // Micro Segmented Bus Activity Indicator
-  float loadAnim = 0.5f + 0.4f * sinf(t * 4.0f);
-  drawSegmentedBar(78, 76, SCREEN_WIDTH - 86, 6, loadAnim, C_CYAN, 0x0185, 10);
-  drawString5x7(78, 85, "BUS LOAD: NORMAL", C_GRAY_MID, 1);
+  // Real SPI bus utilization bar (measured SPI time / frame time)
+  float spiLoad = (frameTimeUs > 0) ? ((float)spiTimeUs / frameTimeUs) : 0.0f;
+  drawSegmentedBar(78, 76, SCREEN_WIDTH - 86, 6, spiLoad, C_CYAN, 0x0185, 10);
+  char busStr[20];
+  snprintf(busStr, sizeof busStr, "SPI %dM", SPI_FREQ_MHZ);
+  drawString5x7(78, 85, busStr, C_GRAY_MID, 1);
 
-  // --------------------------------------------------------------------------
-  //   3. THERMAL MONITOR & SPARKLINE GRAPH (y: 104..180, h: 76)
-  // --------------------------------------------------------------------------
+  // ---- THERMAL CARD ----
   uint16_t thermAccent = (currentTemp < 40.0f) ? C_GREEN : ((currentTemp < 55.0f) ? C_GOLD : C_RED);
   drawTechCard(3, 104, SCREEN_WIDTH - 6, 76, "THERMAL", thermAccent);
 
-  // Temperature Value (Large 8x12 Bold)
+  long tRound = lroundf(currentTemp * 10.0f);
   char tempStr[12];
-  snprintf(tempStr, sizeof tempStr, "%d.%d", (int)currentTemp, (int)(currentTemp * 10.0f) % 10);
+  snprintf(tempStr, sizeof tempStr, "%ld.%ld", tRound / 10, (tRound < 0 ? -tRound : tRound) % 10);
   drawString8x12(10, 116, tempStr, thermAccent, 1);
   drawString5x7(10 + getStringWidth8x12(tempStr, 1) + 2, 116, "~C", thermAccent, 1);
 
-  // Status Badge
   const char *statusText = (currentTemp < 40.0f) ? "NOMINAL" : ((currentTemp < 55.0f) ? "WARM" : "HOT!");
   int16_t stW = getStringWidth5x7(statusText, 1);
   fillRect(SCREEN_WIDTH - 14 - stW, 116, stW + 6, 10, thermAccent == C_GREEN ? C_GREEN_DIM : C_GOLD_DIM);
   drawRect(SCREEN_WIDTH - 14 - stW, 116, stW + 6, 10, thermAccent);
   drawString5x7(SCREEN_WIDTH - 11 - stW, 118, statusText, C_WHITE, 1);
 
-  // Min / Max Readings
   char mmStr[24];
   snprintf(mmStr, sizeof mmStr, "L:%d.~ H:%d.~", (int)minTemp, (int)maxTemp);
   drawString5x7(82, 118, mmStr, C_GRAY_MID, 1);
 
-  // Real-time Temperature Sparkline Graph
   drawSparkline(8, 130, SCREEN_WIDTH - 16, 42, thermAccent, 0x0163);
 
-  // --------------------------------------------------------------------------
-  //   4. SRAM & HEAP ENGINE (y: 186..256, h: 70)
-  // --------------------------------------------------------------------------
+  // ---- MEMORY CARD ----
   drawTechCard(3, 186, SCREEN_WIDTH - 6, 70, "MEMORY HEAP", C_CYAN);
 
   uint32_t usedKB = memUsed / 1024;
@@ -783,21 +767,30 @@ void loop() {
   snprintf(heapStr, sizeof heapStr, "%luK FREE", (unsigned long)freeKB);
   drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(heapStr, 1), 202, heapStr, C_GRAY_LIGHT, 1);
 
-  // 20-Segment High-Tech Power Bar
   drawSegmentedBar(10, 214, SCREEN_WIDTH - 20, 8, memPercent, C_CYAN, 0x0185, 20);
 
-  // Micro Info Badges
-  drawString5x7(10, 228, "TOTAL: 520 KB", C_GRAY_LIGHT, 1);
+  char totStr[24];
+  snprintf(totStr, sizeof totStr, "HEAP: %lu KB", (unsigned long)totalKB);
+  drawString5x7(10, 228, totStr, C_GRAY_LIGHT, 1);
   char pctStr[16];
   snprintf(pctStr, sizeof pctStr, "%d.%d%%", (int)(memPercent * 100), (int)(memPercent * 1000) % 10);
   drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(pctStr, 1), 228, pctStr, C_GOLD, 1);
 
-  drawString5x7(10, 240, "SRAM0:[OK] SRAM1:[OK] FLASH:16MB", C_GRAY_MID, 1);
+  char physStr[24];
+  snprintf(physStr, sizeof physStr, "SRAM %dKB", PHYS_SRAM_KB);
+  drawString5x7(10, 240, physStr, C_GRAY_MID, 1);
+  snprintf(physStr, sizeof physStr, "FLASH %dMB", PHYS_FLASH_MB);
+  drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(physStr, 1), 240, physStr, C_GRAY_MID, 1);
 
-  // --------------------------------------------------------------------------
-  //   5. SYSTEM UPTIME & TELEMETRY CLOCK (y: 262..316, h: 54)
-  // --------------------------------------------------------------------------
-  drawTechCard(3, 262, SCREEN_WIDTH - 6, 54, "UPTIME & FPS", C_MAGENTA);
+  // ---- UPTIME CARD ----
+  drawTechCard(3, 262, SCREEN_WIDTH - 6, 54, "UPTIME", C_MAGENTA);
+
+  uint32_t totalSec = (now - bootTimeMs) / 1000;
+  uint32_t days     = totalSec / 86400;
+  uint32_t hours    = (totalSec % 86400) / 3600;
+  uint32_t minutes  = (totalSec % 3600) / 60;
+  uint32_t seconds  = totalSec % 60;
+  uint32_t tenths   = (now % 1000) / 100;
 
   char timeStr[16];
   snprintf(timeStr, sizeof timeStr, "%02lu:%02lu:%02lu.%lu",
@@ -808,23 +801,164 @@ void loop() {
   snprintf(dayStr, sizeof dayStr, "D+%lu", (unsigned long)days);
   drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(dayStr, 1), 277, dayStr, C_GOLD, 1);
 
-  // Live FPS & System Diagnostics
   char fpsStr[20];
-  snprintf(fpsStr, sizeof fpsStr, "FPS: %d.%d", (int)measuredFPS, (int)(measuredFPS * 10) % 10);
+  snprintf(fpsStr, sizeof fpsStr, "FPS %d.%d", (int)measuredFPS, (int)(measuredFPS * 10) % 10);
   drawString5x7(10, 292, fpsStr, C_GREEN, 1);
 
-  drawString5x7(80, 292, "SPI0: 24MHz", C_GRAY_LIGHT, 1);
+  drawString5x7(80, 292, "DBUF 100%", C_GRAY_LIGHT, 1);
 
   char cycStr[24];
-  snprintf(cycStr, sizeof cycStr, "FRAME: #%lu", (unsigned long)frameCounter);
+  snprintf(cycStr, sizeof cycStr, "FRAME #%lu", (unsigned long)frameCounter);
   drawString5x7(10, 302, cycStr, C_GRAY_MID, 1);
   drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7("IPS 172x320", 1), 302, "IPS 172x320", C_GRAY_MID, 1);
+}
 
-  // --------------------------------------------------------------------------
-  //   6. FLUSH TO DISPLAY (Zero Flicker Double Buffer)
-  // --------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+//   PAGE 1 - PERFORMANCE / REAL-TIME TIMING
+// ----------------------------------------------------------------------------
+void renderPagePerf() {
+  drawTechCard(3, 26, SCREEN_WIDTH - 6, 132, "PERFORMANCE", C_CYAN);
+
+  float cpuLoad = (frameTimeUs > 0) ? ((float)renderTimeUs / frameTimeUs) : 0.0f;
+  float spiLoad = (frameTimeUs > 0) ? ((float)spiTimeUs / frameTimeUs) : 0.0f;
+  if (cpuLoad > 1.0f) cpuLoad = 1.0f;
+  if (spiLoad > 1.0f) spiLoad = 1.0f;
+
+  // FPS readout
+  char s[24];
+  snprintf(s, sizeof s, "%d", (int)measuredFPS);
+  drawString8x12(10, 42, s, C_WHITE, 1);
+  drawString5x7(10 + getStringWidth8x12(s, 1) + 2, 46, "FPS", C_GREEN, 1);
+
+  char fc[24];
+  snprintf(fc, sizeof fc, "#%lu", (unsigned long)frameCounter);
+  drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(fc, 1), 44, fc, C_GRAY_MID, 1);
+
+  // CPU LOAD bar
+  drawString5x7(10, 66, "CPU LOAD", C_GOLD, 1);
+  char pc[12];
+  snprintf(pc, sizeof pc, "%d%%", (int)(cpuLoad * 100));
+  drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(pc, 1), 66, pc, C_GOLD, 1);
+  drawSegmentedBar(10, 76, SCREEN_WIDTH - 20, 8, cpuLoad, C_GOLD, 0x1041, 20);
+
+  // SPI LOAD bar
+  drawString5x7(10, 90, "SPI LOAD", C_CYAN, 1);
+  char ps[12];
+  snprintf(ps, sizeof ps, "%d%%", (int)(spiLoad * 100));
+  drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(ps, 1), 90, ps, C_CYAN, 1);
+  drawSegmentedBar(10, 100, SCREEN_WIDTH - 20, 8, spiLoad, C_CYAN, 0x0185, 20);
+
+  // Timing readouts (real, measured)
+  char r[22], sp[22], fr[22];
+  snprintf(r,  sizeof r,  "RENDER %lu.%lum", (unsigned long)(renderTimeUs / 1000), (unsigned long)(renderTimeUs % 1000) / 100);
+  snprintf(sp, sizeof sp, "SPI    %lu.%lum", (unsigned long)(spiTimeUs / 1000), (unsigned long)(spiTimeUs % 1000) / 100);
+  snprintf(fr, sizeof fr, "FRAME  %lu.%lum", (unsigned long)(frameTimeUs / 1000), (unsigned long)(frameTimeUs % 1000) / 100);
+  drawString5x7(10, 118, r,  C_GRAY_LIGHT, 1);
+  drawString5x7(10, 130, sp, C_GRAY_LIGHT, 1);
+  drawString5x7(10, 142, fr, C_GRAY_LIGHT, 1);
+}
+
+// ----------------------------------------------------------------------------
+//   PAGE 2 - SYSTEM OVERVIEW
+// ----------------------------------------------------------------------------
+static void sysRow(int16_t y, const char *label, uint16_t lcol, const char *value, uint16_t vcol) {
+  drawString5x7(12, y, label, lcol, 1);
+  drawString5x7(SCREEN_WIDTH - 12 - getStringWidth5x7(value, 1), y, value, vcol, 1);
+}
+
+void renderPageSystem() {
+  drawTechCard(3, 26, SCREEN_WIDTH - 6, 160, "SYSTEM", C_MAGENTA);
+
+  int16_t y = 42;
+  char v[32];
+
+  sysRow(y, "MODEL", C_GRAY_LIGHT, "RP2350A", C_WHITE); y += 14;
+  snprintf(v, sizeof v, "%d MHZ", cpuMHz);
+  sysRow(y, "CLOCK", C_GRAY_LIGHT, v, C_WHITE); y += 14;
+  snprintf(v, sizeof v, "%d", PHYS_CORES);
+  sysRow(y, "CORES", C_GRAY_LIGHT, v, C_WHITE); y += 14;
+  snprintf(v, sizeof v, "%d KB", PHYS_SRAM_KB);
+  sysRow(y, "SRAM", C_GRAY_LIGHT, v, C_WHITE); y += 14;
+  snprintf(v, sizeof v, "%d MB", PHYS_FLASH_MB);
+  sysRow(y, "FLASH", C_GRAY_LIGHT, v, C_WHITE); y += 14;
+
+  y += 4; // small gap
+
+  uint32_t usedKB = memUsed / 1024;
+  uint32_t freeKB = memFree / 1024;
+  snprintf(v, sizeof v, "%lu KB", (unsigned long)freeKB);
+  sysRow(y, "HEAP FREE", C_CYAN, v, C_CYAN); y += 14;
+  snprintf(v, sizeof v, "%lu KB", (unsigned long)usedKB);
+  sysRow(y, "HEAP USED", C_GOLD, v, C_GOLD); y += 14;
+
+  long tRound = lroundf(currentTemp * 10.0f);
+  snprintf(v, sizeof v, "%ld.%ld C", tRound / 10, (tRound < 0 ? -tRound : tRound) % 10);
+  sysRow(y, "TEMP", C_GRAY_LIGHT, v, C_WHITE); y += 14;
+
+  sysRow(y, "SDK", C_GRAY_LIGHT, "Arduino-Pico", C_WHITE); y += 14;
+  sysRow(y, "BUILD", C_GRAY_LIGHT, __DATE__, C_GRAY_MID); y += 14;
+  sysRow(y, "BUS", C_GRAY_LIGHT, "SPI0", C_WHITE); y += 14;
+  snprintf(v, sizeof v, "%d MHZ", SPI_FREQ_MHZ);
+  sysRow(y, "SPI CLK", C_GRAY_LIGHT, v, C_WHITE);
+}
+
+// ============================================================================
+//   Main Render Loop
+// ============================================================================
+void loop() {
+  uint32_t now = millis();
+  uint32_t loopStartUs = micros();
+
+  // Rotate pages
+  if (now >= pageSwitchAt) {
+    currentPage = (currentPage + 1) % PAGE_COUNT;
+    pageSwitchAt = now + PAGE_INTERVAL_MS;
+  }
+
+  // Measure real FPS every 500ms
+  static uint32_t fpsTimer = 0;
+  static uint32_t frameCountLast = 0;
+  if (now - fpsTimer >= 500) {
+    measuredFPS = ((frameCounter - frameCountLast) * 1000.0f) / (now - fpsTimer);
+    frameCountLast = frameCounter;
+    fpsTimer = now;
+  }
+  frameCounter++;
+
+  // Sample hardware telemetry every 150ms
+  static uint32_t lastSample = 0;
+  if (now - lastSample > 150) {
+    sampleTelemetry();
+    lastSample = now;
+  }
+
+  // Clear framebuffer + background grid + outer frame
+  fillScreen(C_BG);
+  for (int16_t gy = 4; gy < SCREEN_HEIGHT; gy += 14)
+    for (int16_t gx = 4; gx < SCREEN_WIDTH; gx += 14)
+      drawPixel(gx, gy, C_GRID_DOT);
+
+  drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, C_PANEL_BORDER);
+  drawPixel(1, 1, C_CYAN); drawPixel(SCREEN_WIDTH - 2, 1, C_CYAN);
+  drawPixel(1, SCREEN_HEIGHT - 2, C_CYAN); drawPixel(SCREEN_WIDTH - 2, SCREEN_HEIGHT - 2, C_CYAN);
+
+  renderHeader();
+
+  switch (currentPage) {
+    case 0: renderPageMain();   break;
+    case 1: renderPagePerf();   break;
+    case 2: renderPageSystem(); break;
+  }
+
+  renderTimeUs = micros() - loopStartUs; // time spent drawing this frame
+
+  // Flush to display (measure SPI transfer time)
+  uint32_t spiStartUs = micros();
   tft.setWindow(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1);
   tft.burst(fb, SCREEN_WIDTH * SCREEN_HEIGHT);
+  spiTimeUs = micros() - spiStartUs;
 
-  delay(6); // Smooth 60 FPS pacing
+  frameTimeUs = micros() - loopStartUs;
+
+  delay(3);
 }
